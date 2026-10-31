@@ -1,0 +1,4 @@
+--target=~/.local
+--no-folding
+--ignore=__pycache__
+--ignore=\.py[cod]$
