@@ -1,0 +1,975 @@
+#!/usr/bin/env python3
+"""grok-voice — диктовка через grok-voice-transcribe-2.0.
+
+Usage:
+  grok-voice                  запись до Enter, печать и копирование
+  grok-voice --toggle         хоткей: 1-е нажатие пишет, 2-е останавливает и вводит
+  grok-voice file.wav         транскрибировать существующий файл
+  grok-voice --type           ещё ввести текст в активное окно
+
+Options: --lang CODE  --no-clipboard  --selftest
+Auth:    ~/.grok/auth.json (вход grok; протух — откройте grok один раз)
+"""
+import atexit
+import base64
+import hashlib
+import json
+import os
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+
+HOST = "api.x.ai"
+MODEL = "grok-voice-transcribe-2.0"
+POST_URL = "https://api.x.ai/v1/stt"
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MIN_PCM = 3200
+MIN_FILE = 1024
+PIDFILE = f"/run/user/{os.getuid()}/grok-voice.pid"
+AUTH = os.path.expanduser("~/.grok/auth.json")
+LOGIN_EXPIRED = "grok login expired; open grok once"
+
+
+def notify(msg):
+    """GNOME desktop notification — the only visible channel in hotkey mode."""
+    try:
+        subprocess.run(["notify-send", "Grok Voice", msg],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        pass
+
+
+def fail(msg):
+    notify(msg)
+    sys.exit(msg)
+
+
+def redact(text, key):
+    if key and key in text:
+        return text.replace(key, "redacted")
+    return text
+
+
+def credential_expired(expires_at):
+    if not isinstance(expires_at, str) or not expires_at:
+        return True
+    raw = expires_at.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    # fromisoformat accepts at most 6 fractional digits.
+    if "." in raw:
+        head, frac = raw.split(".", 1)
+        digits = []
+        rest = []
+        for i, ch in enumerate(frac):
+            if ch.isdigit() and not rest:
+                digits.append(ch)
+            else:
+                rest = list(frac[i:])
+                break
+        raw = head + "." + "".join(digits[:6]) + "".join(rest)
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return True
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt <= datetime.now(timezone.utc)
+
+
+def load_key():
+    """Bearer from ~/.grok/auth.json. Never printed, never put in a URL."""
+    try:
+        with open(AUTH, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        fail(LOGIN_EXPIRED)
+    if not isinstance(data, dict):
+        fail(LOGIN_EXPIRED)
+    obj = next((v for k, v in data.items()
+                if str(k).startswith("https://auth.x.ai::")), None)
+    if not isinstance(obj, dict):
+        fail(LOGIN_EXPIRED)
+    key = obj.get("key")
+    if not isinstance(key, str) or not key or credential_expired(obj.get("expires_at")):
+        fail(LOGIN_EXPIRED)
+    return key
+
+
+def stt_target(lang):
+    query = urllib.parse.urlencode([
+        ("model", MODEL),
+        ("sample_rate", "16000"),
+        ("encoding", "pcm"),
+        ("language", lang),
+        ("format", "true"),
+    ])
+    return "/v1/stt?" + query
+
+
+def encode_frame(opcode, payload):
+    """Client frame: FIN, masked. Payload is raw bytes, not base64."""
+    head = bytearray([0x80 | opcode])
+    length = len(payload)
+    if length < 126:
+        head.append(0x80 | length)
+    elif length < 65536:
+        head.append(0x80 | 126)
+        head += struct.pack(">H", length)
+    else:
+        head.append(0x80 | 127)
+        head += struct.pack(">Q", length)
+    mask = os.urandom(4)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return bytes(head) + mask + masked
+
+
+class BufSock:
+    def __init__(self, sock, leftover=b""):
+        self.sock = sock
+        self.buf = leftover
+
+    def recv(self, n):
+        if self.buf:
+            out = self.buf[:n]
+            self.buf = self.buf[n:]
+            return out
+        return self.sock.recv(n)
+
+    def sendall(self, data):
+        self.sock.sendall(data)
+
+    def settimeout(self, timeout):
+        self.sock.settimeout(timeout)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def connect_tls():
+    raw = socket.create_connection((HOST, 443), timeout=60)
+    try:
+        sock = ssl.create_default_context().wrap_socket(raw, server_hostname=HOST)
+    except BaseException:
+        raw.close()
+        raise
+    sock.settimeout(60)
+    return sock
+
+
+def read_headers(sock):
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+        if len(buf) > 65536:
+            break
+    head, sep, rest = buf.partition(b"\r\n\r\n")
+    if not sep:
+        fail("network error: incomplete handshake — check connection")
+    return head.decode("iso-8859-1", "replace"), rest
+
+
+def parse_status(head):
+    lines = head.split("\r\n")
+    parts = lines[0].split(" ", 2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        fail("network error: bad handshake — check connection")
+    headers = {}
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        name, value = line.split(":", 1)
+        headers[name.strip().lower()] = value.strip()
+    reason = parts[2] if len(parts) > 2 else ""
+    return int(parts[1]), reason, headers
+
+
+def open_ws(lang, key):
+    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+    target = stt_target(lang)
+    req = (
+        f"GET {target} HTTP/1.1\r\n"
+        f"Host: {HOST}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        f"Sec-WebSocket-Key: {ws_key}\r\n"
+        f"Authorization: Bearer {key}\r\n"
+        "\r\n"
+    )
+    sock = connect_tls()
+    try:
+        sock.sendall(req.encode("ascii"))
+        head, rest = read_headers(sock)
+        status, reason, headers = parse_status(head)
+        if status in (401, 403):
+            fail(LOGIN_EXPIRED)
+        if status != 101:
+            fail(redact(f"API error {status}: {reason}", key))
+        expect = base64.b64encode(
+            hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+        if headers.get("sec-websocket-accept") != expect:
+            fail("network error: bad websocket accept — check connection")
+        return BufSock(sock, rest)
+    except BaseException:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+def recv_exact(sock, n, deadline):
+    buf = b""
+    while len(buf) < n:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("timeout")
+        sock.settimeout(left)
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("connection closed")
+        buf += chunk
+    return buf
+
+
+def read_frame(sock, deadline):
+    try:
+        hdr = recv_exact(sock, 2, deadline)
+    except ConnectionError:
+        return None
+    b0, b1 = hdr[0], hdr[1]
+    length = b1 & 0x7F
+    if length == 126:
+        length = struct.unpack(">H", recv_exact(sock, 2, deadline))[0]
+    elif length == 127:
+        length = struct.unpack(">Q", recv_exact(sock, 8, deadline))[0]
+    mask = recv_exact(sock, 4, deadline) if b1 & 0x80 else None
+    payload = recv_exact(sock, length, deadline) if length else b""
+    if mask:
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return bool(b0 & 0x80), b0 & 0x0F, payload
+
+
+def fail_api(event, key):
+    message = event.get("message") if isinstance(event, dict) else None
+    if not isinstance(message, str):
+        message = json.dumps(event, ensure_ascii=False)
+    fail(redact(f"API error: {message}", key))
+
+
+def read_event(sock, deadline, key):
+    """One JSON text message. Ping gets a pong with the same payload. Close ends the read."""
+    parts = []
+    opcode = None
+    while True:
+        frame = read_frame(sock, deadline)
+        if frame is None:
+            return None
+        fin, op, payload = frame
+        if op == 0x9:
+            sock.sendall(encode_frame(0xA, payload))
+            continue
+        if op == 0xA:
+            continue
+        if op == 0x8:
+            return None
+        if op not in (0x0, 0x1):
+            if fin:
+                parts = []
+                opcode = None
+            continue
+        if op != 0x0:
+            opcode = op
+            parts = [payload]
+        else:
+            parts.append(payload)
+        if not fin:
+            continue
+        if opcode != 0x1:
+            parts = []
+            opcode = None
+            continue
+        try:
+            event = json.loads(b"".join(parts))
+        except json.JSONDecodeError:
+            parts = []
+            opcode = None
+            continue
+        if isinstance(event, dict) and event.get("type") == "error":
+            fail_api(event, key)
+        return event
+
+
+def wait_type(sock, want, deadline, key):
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("timeout")
+        event = read_event(sock, deadline, key)
+        if event is None:
+            return None
+        if isinstance(event, dict) and event.get("type") == want:
+            return event
+
+
+def take_prefix(chunks, minimum):
+    """Pull until `minimum` bytes or the iterator ends. A short chunk is not the end."""
+    prefix = []
+    total = 0
+    it = iter(chunks)
+    for chunk in it:
+        if not chunk:
+            continue
+        prefix.append(chunk)
+        total += len(chunk)
+        if total >= minimum:
+            return prefix, it
+    if total < minimum:
+        return None, it
+    return prefix, it
+
+
+def transcribe_pcm(chunks, lang):
+    prefix, rest = take_prefix(chunks, MIN_PCM)
+    if prefix is None:
+        fail("nothing recorded — empty audio")
+    key = load_key()
+    sock = None
+    try:
+        sock = open_ws(lang, key)
+        try:
+            created = wait_type(sock, "transcript.created", time.monotonic() + 15, key)
+        except TimeoutError:
+            fail("network error: no transcript.created — check connection")
+        if created is None:
+            fail("network error: no transcript.created — check connection")
+        sock.settimeout(60)
+        for chunk in prefix:
+            sock.sendall(encode_frame(0x2, chunk))
+        for chunk in rest:
+            if chunk:
+                sock.sendall(encode_frame(0x2, chunk))
+        sock.sendall(encode_frame(0x1, b'{"type":"finalize"}'))
+        sock.sendall(encode_frame(0x1, b'{"type":"audio.done"}'))
+        try:
+            done = wait_type(sock, "transcript.done", time.monotonic() + 60, key)
+        except TimeoutError as e:
+            fail(f"network error: {e} — check connection")
+        raw = json.dumps(done, ensure_ascii=False) if isinstance(done, dict) else ""
+        text = done.get("text") if isinstance(done, dict) else None
+        if not isinstance(text, str) or not text:
+            fail("empty result: " + raw[:500])
+        return text
+    except SystemExit:
+        raise
+    except urllib.error.URLError as e:
+        fail(f"network error: {getattr(e, 'reason', e)} — check connection")
+    except (TimeoutError, OSError) as e:
+        fail(f"network error: {getattr(e, 'reason', e)} — check connection")
+    finally:
+        if sock is not None:
+            sock.close()
+
+
+def stream_pcm(pcm: bytes, lang: str) -> str:
+    def slices():
+        for i in range(0, len(pcm), MIN_PCM):
+            yield pcm[i:i + MIN_PCM]
+    return transcribe_pcm(slices(), lang)
+
+
+def http_error_message(body, key):
+    raw = body.decode("utf-8", "replace").strip()
+    msg = None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        data = None
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict) and isinstance(err.get("message"), str):
+            msg = err["message"]
+        elif isinstance(err, str):
+            msg = err
+        elif isinstance(data.get("message"), str):
+            msg = data["message"]
+    if msg is None:
+        msg = raw
+    return redact(msg[:500], key)
+
+
+def encode_multipart(lang, file_bytes):
+    boundary = "gv" + uuid.uuid4().hex
+    while boundary.encode("ascii") in file_bytes:
+        boundary = "gv" + uuid.uuid4().hex
+    parts = []
+    for name, value in (("model", MODEL), ("language", lang), ("format", "true")):
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n'
+            f"\r\n"
+            f"{value}\r\n"
+        )
+    head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="audio.bin"\r\n'
+        f"Content-Type: application/octet-stream\r\n"
+        f"\r\n"
+    )
+    body = ("".join(parts) + head).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("ascii")
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
+def post_file(path, lang):
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        fail("nothing recorded — empty audio")
+    if size < MIN_FILE:
+        fail("nothing recorded — empty audio")
+    key = load_key()
+    with open(path, "rb") as f:
+        file_bytes = f.read()
+    body, content_type = encode_multipart(lang, file_bytes)
+    req = urllib.request.Request(
+        POST_URL, data=body, method="POST",
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Accept": "application/json",
+            "Content-Type": content_type,
+        })
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            fail(LOGIN_EXPIRED)
+        try:
+            err_body = e.read()
+        except Exception:
+            err_body = b""
+        fail(f"API error {e.code}: {http_error_message(err_body, key)}")
+    except urllib.error.URLError as e:
+        fail(f"network error: {getattr(e, 'reason', e)} — check connection")
+    except (TimeoutError, ssl.SSLError) as e:
+        fail(f"network error: {e} — check connection")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        data = None
+    text = data.get("text") if isinstance(data, dict) else None
+    if not isinstance(text, str) or not text:
+        fail("empty result: " + raw.decode("utf-8", "replace")[:500])
+    return text
+
+
+def fix_wav(path):
+    """pw-record leaves bogus RIFF sizes if it is signalled mid-write."""
+    with open(path, "rb") as fh:
+        blob = fh.read()
+    if len(blob) < 44 or blob[:4] != b"RIFF" or blob[8:12] != b"WAVE":
+        fail("recording failed: not a WAV")
+    riff_sz = struct.unpack_from("<I", blob, 4)[0]
+    data_sz = struct.unpack_from("<I", blob, 40)[0]
+    real = len(blob) - 44
+    if riff_sz != len(blob) - 8 or data_sz != real:
+        blob = (blob[:4] + struct.pack("<I", len(blob) - 8) + blob[8:40]
+                + struct.pack("<I", real) + blob[44:])
+        with open(path, "wb") as fh:
+            fh.write(blob)
+
+
+def record_wav(path, interactive):
+    """Record 16 kHz mono PCM16 WAV until Enter or SIGUSR1."""
+    stopped = False
+
+    def _stop(*_):
+        nonlocal stopped
+        stopped = True
+
+    try:
+        proc = subprocess.Popen(
+            ["pw-record", "--rate", "16000", "--channels", "1",
+             "--format", "s16", path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        fail("pw-record not found (PipeWire). Install pipewire-utils.")
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGUSR1):
+        signal.signal(sig, _stop)
+    if interactive:
+        sys.stderr.write("Recording… press Enter to stop\n")
+        try:
+            input()
+        except (EOFError, KeyboardInterrupt):
+            pass
+    else:
+        notify("Recording… press the hotkey again to stop")
+        while not stopped:
+            signal.pause()
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    fix_wav(path)
+
+
+def capture(lang, interactive):
+    fd, path = tempfile.mkstemp(suffix=".wav", prefix="grok-voice-")
+    os.close(fd)
+    try:
+        record_wav(path, interactive)
+        return post_file(path, lang)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def clip(text):
+    if subprocess.run(["sh", "-c", "command -v wl-copy"],
+                      capture_output=True).returncode == 0:
+        subprocess.run(["wl-copy"], input=text.encode())
+        return True
+    return False
+
+
+def emit(text, do_type, do_clip):
+    print(text)
+    if do_clip and not clip(text):
+        sys.stderr.write("(wl-copy not found, skipped clipboard)\n")
+    if do_type and not type_text(text):
+        sys.stderr.write("(typing failed — is ydotoold running? "
+                         "try `systemctl restart ydotool`)\n")
+        notify("Couldn't type — result is in the clipboard"
+               if do_clip else "Couldn't type — result is on stdout")
+
+
+def type_text(text):
+    try:
+        if subprocess.run(["wtype", "--", text]).returncode == 0:
+            return True
+    except FileNotFoundError:
+        pass
+    # Mutter has no virtual-keyboard-unstable-v1. Clipboard + Ctrl+V is layout-safe.
+    if (subprocess.run(["sh", "-c", "command -v ydotool"],
+                       capture_output=True).returncode == 0 and clip(text)):
+        time.sleep(0.15)
+        if subprocess.run(["ydotool", "key", "29:1", "47:1", "47:0",
+                           "29:0"]).returncode == 0:
+            return True
+    try:
+        return subprocess.run(["ydotool", "type", "--", text]).returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def stop_recorder():
+    """Second --toggle press. Signal only a live grok-voice; otherwise drop the pidfile."""
+    try:
+        pid = int(open(PIDFILE).read())
+        if b"grok-voice" in open(f"/proc/{pid}/cmdline", "rb").read():
+            os.kill(pid, signal.SIGUSR1)
+            return
+    except (OSError, ValueError):
+        pass
+    try:
+        os.unlink(PIDFILE)
+    except OSError:
+        pass
+
+
+def _server_frame(opcode, payload):
+    length = len(payload)
+    head = bytes([0x80 | opcode])
+    if length < 126:
+        head += bytes([length])
+    elif length < 65536:
+        head += bytes([126]) + struct.pack(">H", length)
+    else:
+        head += bytes([127]) + struct.pack(">Q", length)
+    return head + payload
+
+
+def _parse_client_frames(buf):
+    frames = []
+    i = 0
+    while i + 2 <= len(buf):
+        b0, b1 = buf[i], buf[i + 1]
+        i += 2
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        if length == 126:
+            if i + 2 > len(buf):
+                break
+            length = struct.unpack(">H", buf[i:i + 2])[0]
+            i += 2
+        elif length == 127:
+            if i + 8 > len(buf):
+                break
+            length = struct.unpack(">Q", buf[i:i + 8])[0]
+            i += 8
+        mask = b""
+        if masked:
+            if i + 4 > len(buf):
+                break
+            mask = buf[i:i + 4]
+            i += 4
+        if i + length > len(buf):
+            break
+        payload = buf[i:i + length]
+        i += length
+        if masked:
+            payload = bytes(b ^ mask[j % 4] for j, b in enumerate(payload))
+        frames.append((bool(b0 & 0x80), b0 & 0x0F, masked, payload, bytes([b0, b1])))
+    return frames
+
+
+class _ScriptSock:
+    """In-memory peer. No real socket. Handshake response is built from the client's key."""
+
+    def __init__(self, status_line, done_payload=b""):
+        self.sent = b""
+        self.out = b""
+        self.phase = 0
+        self.status_line = status_line
+        self.done_payload = done_payload
+
+    def sendall(self, data):
+        self.sent += data
+
+    def recv(self, n):
+        if self.phase == 0 and b"\r\n\r\n" in self.sent:
+            self.phase = 1
+            self.out = self._handshake()
+        if not self.out and self.phase == 1 and self._client_finished():
+            self.phase = 2
+            self.out = self.done_payload
+        if not self.out:
+            return b""
+        chunk = self.out[:n]
+        self.out = self.out[n:]
+        return chunk
+
+    def settimeout(self, _timeout):
+        pass
+
+    def close(self):
+        pass
+
+    def _ws_key(self):
+        for line in self.sent.split(b"\r\n"):
+            if line.lower().startswith(b"sec-websocket-key:"):
+                return line.split(b":", 1)[1].strip().decode("ascii")
+        raise AssertionError("no websocket key")
+
+    def _handshake(self):
+        if not self.status_line.startswith("HTTP/1.1 101"):
+            return (self.status_line + "\r\nContent-Length: 0\r\n\r\n").encode("ascii")
+        accept = base64.b64encode(hashlib.sha1(
+            (self._ws_key() + WS_GUID).encode("ascii")).digest()).decode("ascii")
+        http = (
+            self.status_line + "\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n"
+            "\r\n"
+        ).encode("ascii")
+        created = _server_frame(0x1, json.dumps({"type": "transcript.created"}).encode("ascii"))
+        return http + created
+
+    def _client_finished(self):
+        body = self.sent.split(b"\r\n\r\n", 1)[1]
+        texts = [p for fin, op, masked, p, raw in _parse_client_frames(body) if op == 0x1]
+        return b'{"type":"finalize"}' in texts and b'{"type":"audio.done"}' in texts
+
+
+def selftest():
+    import io
+    global PIDFILE, AUTH, load_key
+    real_connect = socket.create_connection
+    real_wrap = ssl.SSLContext.wrap_socket
+    real_urlopen = urllib.request.urlopen
+    real_run = subprocess.run
+    real_load = load_key
+    real_pid = PIDFILE
+    real_auth = AUTH
+    connected = []
+    notified = []
+    fake_key = "fake-secret-key"
+
+    def boom(*_a, **_k):
+        connected.append("connect")
+        raise AssertionError("unexpected connect")
+
+    def wrap_same(self, sock, server_hostname=None, **_k):
+        assert server_hostname == HOST
+        return sock
+
+    def use_sock(factory):
+        def create(addr, timeout=None):
+            assert addr == (HOST, 443)
+            connected.append(addr)
+            return factory()
+        socket.create_connection = create
+        ssl.SSLContext.wrap_socket = wrap_same
+
+    def fake_run(rc):
+        pred = rc if callable(rc) else (lambda _c: rc)
+
+        def run(*a, **_k):
+            notified.append(a[0])
+            return type("R", (), {"returncode": pred(a[0][0])})()
+        return run
+
+    socket.create_connection = boom
+    ssl.SSLContext.wrap_socket = wrap_same
+    subprocess.run = fake_run(0)
+    try:
+        assert stt_target("ru") == (
+            "/v1/stt?model=grok-voice-transcribe-2.0&sample_rate=16000"
+            "&encoding=pcm&language=ru&format=true")
+
+        raw = (b"RIFF\xff\xff\xff\xffWAVE" + b"fmt "
+               + struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16)
+               + b"data\x00\x00\x00\x00" + b"\x00" * 100)
+        fd, wav_path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        with open(wav_path, "wb") as fh:
+            fh.write(raw)
+        try:
+            fix_wav(wav_path)
+            fixed = open(wav_path, "rb").read()
+            assert struct.unpack_from("<I", fixed, 4)[0] == len(fixed) - 8
+            assert struct.unpack_from("<I", fixed, 40)[0] == 100
+        finally:
+            os.unlink(wav_path)
+
+        # Under 3200 bytes: no upgrade.
+        before = len(connected)
+        try:
+            transcribe_pcm([b"\x00" * 100], "ru")
+            assert False, "expected empty audio"
+        except SystemExit as e:
+            assert "empty audio" in str(e)
+        assert len(connected) == before
+
+        # Missing auth file and expired expires_at do not connect.
+        AUTH = os.path.join(tempfile.mkdtemp(), "missing-auth.json")
+        try:
+            load_key()
+            assert False, "expected login fail"
+        except SystemExit as e:
+            assert str(e) == LOGIN_EXPIRED
+        assert len(connected) == before
+        expired = os.path.join(tempfile.mkdtemp(), "auth.json")
+        with open(expired, "w", encoding="utf-8") as fh:
+            json.dump({"https://auth.x.ai::x": {
+                "key": fake_key, "expires_at": "2000-01-01T00:00:00Z"}}, fh)
+        AUTH = expired
+        try:
+            load_key()
+            assert False, "expected expired fail"
+        except SystemExit as e:
+            assert str(e) == LOGIN_EXPIRED
+            assert fake_key not in str(e)
+        assert len(connected) == before
+
+        load_key = lambda: fake_key
+        pcm = bytes((i % 256) for i in range(MIN_PCM))
+        done = _server_frame(0x9, b"xyz") + _server_frame(
+            0x1, json.dumps({"type": "transcript.done", "text": "ok"}).encode("ascii"))
+        peer = _ScriptSock("HTTP/1.1 101 Switching Protocols", done)
+        use_sock(lambda: peer)
+        assert transcribe_pcm([pcm, b"\x11\x22"], "ru") == "ok"
+        request, frames_raw = peer.sent.split(b"\r\n\r\n", 1)
+        request_line = request.split(b"\r\n", 1)[0].decode("ascii")
+        assert request_line == (
+            "GET /v1/stt?model=grok-voice-transcribe-2.0&sample_rate=16000"
+            "&encoding=pcm&language=ru&format=true HTTP/1.1")
+        assert b"Authorization: Bearer " + fake_key.encode("ascii") in request
+        assert fake_key not in request_line
+        frames = _parse_client_frames(frames_raw)
+        fin, opcode, masked, payload, raw_head = frames[0]
+        assert fin and opcode == 0x2 and masked and payload == pcm
+        assert raw_head[0] & 0x80 and raw_head[0] & 0x0F == 0x2 and raw_head[1] & 0x80
+        texts = [p for f, op, m, p, h in frames if op == 0x1]
+        assert texts == [b'{"type":"finalize"}', b'{"type":"audio.done"}']
+        pongs = [p for f, op, m, p, h in frames if op == 0xA]
+        assert pongs == [b"xyz"]
+
+        # 401 upgrade: fixed message, fake key absent from exit and notify-send.
+        notified.clear()
+        subprocess.run = fake_run(0)
+        peer401 = _ScriptSock("HTTP/1.1 401 Unauthorized")
+        use_sock(lambda: peer401)
+        try:
+            transcribe_pcm([pcm], "ru")
+            assert False, "expected 401"
+        except SystemExit as e:
+            assert str(e) == LOGIN_EXPIRED
+            assert fake_key not in str(e)
+        assert fake_key.encode("ascii") not in peer401.sent.split(b"\r\n", 1)[0]
+        assert any(c[0] == "notify-send" and LOGIN_EXPIRED in c
+                   and all(fake_key not in str(part) for part in c) for c in notified)
+
+        # File POST field order, file last. Small file never connects.
+        urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("network touched"))
+        with tempfile.NamedTemporaryFile() as small:
+            small.write(b"x" * 100)
+            small.flush()
+            try:
+                post_file(small.name, "ru")
+                assert False, "expected empty file"
+            except SystemExit as e:
+                assert "empty audio" in str(e)
+        captured = {}
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self):
+                return b'{"text":"ok"}'
+
+        def fake_open(req, timeout=0):
+            assert timeout == 60
+            captured["body"] = req.data
+            captured["url"] = req.full_url
+            captured["auth"] = req.headers["Authorization"]
+            return Resp()
+
+        urllib.request.urlopen = fake_open
+        marker = b"\x00FILEBYTES\xff"
+        with tempfile.NamedTemporaryFile() as audio:
+            audio.write(marker + b"\x00" * 1100)
+            audio.flush()
+            assert post_file(audio.name, "ru") == "ok"
+        body = captured["body"]
+        order = [body.find(s) for s in (
+            b"model", b"grok-voice-transcribe-2.0", b"language", b"ru",
+            b"format", b"true", b"file", marker)]
+        assert all(i >= 0 for i in order)
+        assert order == sorted(order) and len(set(order)) == len(order)
+        assert captured["url"] == POST_URL
+        assert captured["auth"] == "Bearer " + fake_key
+        assert fake_key not in captured["url"]
+
+        # Stale pidfile whose cmdline is not grok-voice: remove, do not signal.
+        PIDFILE = os.path.join(tempfile.mkdtemp(), "grok-voice.pid")
+        sleeper = subprocess.Popen(["sleep", "30"])
+        try:
+            with open(PIDFILE, "w", encoding="ascii") as fh:
+                fh.write(str(sleeper.pid))
+            stop_recorder()
+            assert not os.path.exists(PIDFILE)
+            assert sleeper.poll() is None
+        finally:
+            sleeper.kill()
+            sleeper.wait()
+
+        # wtype fails → wl-copy + ydotool Ctrl+V. Missing notify-send does not raise.
+        subprocess.run = fake_run(lambda c: 1 if c == "wtype" else 0)
+        notified.clear()
+        held = sys.stdout
+        sys.stdout = io.StringIO()
+        try:
+            emit("hi", True, False)
+        finally:
+            sys.stdout = held
+        names = [c[0] for c in notified]
+        assert names[0] == "wtype"
+        assert "wl-copy" in names
+        keypress = [c for c in notified if c[0] == "ydotool" and len(c) > 1 and c[1] == "key"]
+        assert keypress and list(keypress[0][2:6]) == ["29:1", "47:1", "47:0", "29:0"]
+        assert names.index("wtype") < names.index("wl-copy") < names.index("ydotool")
+        subprocess.run = lambda *_a, **_k: (_ for _ in ()).throw(
+            FileNotFoundError("notify-send"))
+        notify("x")
+        print("selftest OK")
+    finally:
+        socket.create_connection = real_connect
+        ssl.SSLContext.wrap_socket = real_wrap
+        urllib.request.urlopen = real_urlopen
+        subprocess.run = real_run
+        load_key = real_load
+        PIDFILE = real_pid
+        AUTH = real_auth
+
+
+def usage():
+    sys.stderr.write(__doc__ or "")
+    raise SystemExit(2)
+
+
+def main():
+    args, opts, lang = [], set(), None
+    i = 1
+    while i < len(sys.argv):
+        arg = sys.argv[i]
+        if arg == "--lang" and i + 1 < len(sys.argv):
+            lang = sys.argv[i + 1]
+            i += 2
+        elif arg.startswith("--"):
+            opts.add(arg[2:])
+            i += 1
+        else:
+            args.append(arg)
+            i += 1
+    if lang is None:
+        lang = "ru"
+    known = {"type", "toggle", "no-clipboard", "selftest"}
+    if opts - known or len(args) > 1 or (args and not os.path.isfile(args[0])):
+        usage()
+    if "selftest" in opts:
+        selftest()
+        return
+    if "toggle" in opts and os.path.exists(PIDFILE):
+        stop_recorder()
+        return
+    if "toggle" in opts:
+        with open(PIDFILE, "w", encoding="ascii") as fh:
+            fh.write(str(os.getpid()))
+
+        def _unlink():
+            try:
+                if os.path.isfile(PIDFILE) and open(PIDFILE).read() == str(os.getpid()):
+                    os.unlink(PIDFILE)
+            except OSError:
+                pass
+
+        atexit.register(_unlink)
+    do_type = "type" in opts or "toggle" in opts
+    do_clip = "no-clipboard" not in opts
+    if args:
+        text = post_file(args[0], lang)
+    else:
+        text = capture(lang, interactive="toggle" not in opts)
+    emit(text, do_type, do_clip)
+
+
+if __name__ == "__main__":
+    main()

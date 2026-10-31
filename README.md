@@ -12,6 +12,14 @@
 
   `CHAT` — id чата, `@username` или `избранное`.
 
+- [`grok_voice`](grok_voice/bin/grok-voice) — микрофон пишется во временный файл и уходит в `grok-voice-transcribe-2.0`, `--toggle` — хоткей.
+
+  ```
+  grok-voice
+  grok-voice --toggle
+  grok-voice file.wav
+  ```
+
 ## Установка
 
 Корень репозитория — каталог Stow, каждый каталог утилиты — пакет. Скрипт лежит в `bin/` этого пакета и появляется в `~/.local/bin`. Цель записана в [`.stowrc`](.stowrc).
