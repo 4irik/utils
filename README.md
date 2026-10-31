@@ -19,7 +19,10 @@
 Из корня репозитория:
 
 ```
-stow tg_post
+just install
+just install tg_post
+just uninstall
+just uninstall tg_post
 ```
 
-Убрать ссылки: `stow -D tg_post`.
+Без имени `install` ставит все пакеты, `uninstall` убирает все.
