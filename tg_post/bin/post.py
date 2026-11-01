@@ -270,7 +270,9 @@ def deliver(chat_id, jpegs, caption, entities):
 
 
 def post(chat_tokens, md_path):
-    tmp = Path(tempfile.mkdtemp(prefix="tgpost-"))
+    c = Path.home() / ".cache"
+    c.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="tgpost-", dir=c))
     failed = 0
     try:
         jpegs, caption, entities = prepare(Path(md_path), tmp)
@@ -283,7 +285,6 @@ def post(chat_tokens, md_path):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return 1 if failed else 0
-
 
 def self_check():
     images, text, entities = parse_markdown(
