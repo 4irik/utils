@@ -2,7 +2,8 @@
 """Пост в Telegram из markdown-файла.
 
 Картинки из ![](path) уходят одним альбомом, **жирный** остаётся жирным.
-Чаты задаются id, @username или словом «избранное». Последний аргумент — markdown-файл.
+Чаты задаются id, @username или словом «избранное». Тема форума — chat/id,
+как в t.me/radio_danang/37560. Последний аргумент — markdown-файл.
 """
 
 import json
@@ -156,6 +157,41 @@ def save_jpeg(image, dest):
         raise RuntimeError(f"{dest.name} is over 10MB")
 
 
+def forum_topic_id(token, text):
+    # the number in t.me/chat/<id> is TDLib forum_topic_id, not a message id
+    topic_id = int(text)
+    if topic_id <= 0 or topic_id > 2**31 - 1:
+        raise RuntimeError(f"{token}: forum topic id must fit in 32 bits")
+    return topic_id
+
+
+def split_target(token):
+    raw = token.strip()
+    lower = raw.lower()
+    for prefix in ("https://", "http://"):
+        if lower.startswith(prefix):
+            raw = raw[len(prefix):]
+            lower = raw.lower()
+            break
+    for prefix in ("t.me/", "telegram.me/"):
+        if lower.startswith(prefix):
+            raw = raw[len(prefix):]
+            break
+    parts = [part for part in raw.strip("/").split("/") if part]
+    if len(parts) == 1:
+        return parts[0], None
+    if (len(parts) == 3 and parts[0].lower() == "c"
+            and parts[1].isdigit() and parts[2].isdigit()):
+        return "-100" + parts[1], forum_topic_id(token, parts[2])
+    if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+        raise RuntimeError(
+            f"{token}: link to a post inside a topic; pass {parts[0]}/{parts[1]}"
+        )
+    if len(parts) == 2 and parts[1].isdigit():
+        return parts[0], forum_topic_id(token, parts[1])
+    raise RuntimeError(f"{token}: expected chat or chat/topic")
+
+
 def resolve_chat(token):
     if token.lstrip("-").isdigit():
         return int(token)
@@ -183,41 +219,64 @@ def photo_content(path, caption, entities):
     return item
 
 
-def send_post(chat_id, jpegs, caption, entities):
+def with_topic(payload, topic_id):
+    if topic_id:
+        payload["topic_id"] = {
+            "@type": "messageTopicForum",
+            "forum_topic_id": topic_id,
+        }
+    return payload
+
+
+def send_post(chat_id, topic_id, jpegs, caption, entities):
     if not jpegs:
-        return call("tdlib", {
+        return call("tdlib", with_topic({
             "@type": "sendMessage",
             "chat_id": chat_id,
             "input_message_content": {
                 "@type": "inputMessageText",
                 "text": formatted(caption, entities),
             },
-        })
+        }, topic_id))
     if len(jpegs) == 1:
-        return call("tdlib", {
+        return call("tdlib", with_topic({
             "@type": "sendMessage",
             "chat_id": chat_id,
             "input_message_content": photo_content(jpegs[0], caption, entities),
-        })
+        }, topic_id))
     if len(jpegs) > 10:
         raise RuntimeError("Telegram allows at most 10 photos in one post")
     contents = [
         photo_content(path, caption if i == 0 else "", entities if i == 0 else [])
         for i, path in enumerate(jpegs)
     ]
-    return call("tdlib", {
+    return call("tdlib", with_topic({
         "@type": "sendMessageAlbum",
         "chat_id": chat_id,
         "input_message_contents": contents,
+    }, topic_id))
+
+
+def recent_messages(chat_id, topic_id):
+    if not topic_id:
+        return call("chat.history", {"chat_id": chat_id, "limit": 20})
+    # chat.history is the general topic; a forum topic has its own history
+    return call("tdlib", {
+        "@type": "getForumTopicHistory",
+        "chat_id": chat_id,
+        "forum_topic_id": topic_id,
+        "from_message_id": 0,
+        "offset": 0,
+        "limit": 20,
     })
 
 
-def wait_delivered(chat_id, sent_ids, caption, timeout=360):
+def wait_delivered(chat_id, topic_id, sent_ids, caption, timeout=360):
     # sendMessage returns before TDLib reads the files, so the jpegs must stay until this passes
     sent_ids = set(sent_ids)
     deadline = time.time() + timeout
     while time.time() < deadline:
-        hist = call("chat.history", {"chat_id": chat_id, "limit": 20})
+        hist = recent_messages(chat_id, topic_id)
         by_id = {message["id"]: message for message in hist.get("messages") or []}
         for message_id in sent_ids:
             message = by_id.get(message_id)
@@ -256,17 +315,20 @@ def prepare(md_path, directory):
     return jpegs, caption, entities
 
 
-def deliver(chat_id, jpegs, caption, entities):
-    sent = send_post(chat_id, jpegs, caption, entities)
+def deliver(chat_id, topic_id, jpegs, caption, entities):
+    sent = send_post(chat_id, topic_id, jpegs, caption, entities)
     sent_messages = sent.get("messages") or [sent]
-    delivered = wait_delivered(chat_id, [message["id"] for message in sent_messages], caption)
+    delivered = wait_delivered(
+        chat_id, topic_id, [message["id"] for message in sent_messages], caption,
+    )
     got = (delivered.get("content") or {}).get("caption") or (delivered.get("content") or {}).get("text") or {}
     if got.get("text") != caption:
         raise RuntimeError("sent caption does not match the markdown text")
     got_bold = [e for e in got.get("entities") or [] if (e.get("type") or {}).get("@type") == "textEntityTypeBold"]
     if len(got_bold) != len(entities):
         raise RuntimeError("bold formatting was not kept")
-    print(f"sent {len(sent_messages)} to {chat_id}")
+    where = f"{chat_id}/{topic_id}" if topic_id else str(chat_id)
+    print(f"sent {len(sent_messages)} to {where}")
 
 
 def post(chat_tokens, md_path):
@@ -278,7 +340,8 @@ def post(chat_tokens, md_path):
         jpegs, caption, entities = prepare(Path(md_path), tmp)
         for token in chat_tokens:
             try:
-                deliver(resolve_chat(token), jpegs, caption, entities)
+                chat_token, topic_id = split_target(token)
+                deliver(resolve_chat(chat_token), topic_id, jpegs, caption, entities)
             except (OSError, RuntimeError, UnidentifiedImageError) as err:
                 print(f"{token}: {err}", file=sys.stderr)
                 failed += 1
@@ -306,6 +369,18 @@ def self_check():
     fitted = fit_telegram(wide)
     assert sum(fitted.size) <= SIDE_SUM_LIMIT
     assert fitted.getpixel((0, 0)) == (1, 2, 3)
+    assert split_target("radio_danang/37560") == ("radio_danang", 37560)
+    assert split_target("@radio_danang/37560") == ("@radio_danang", 37560)
+    assert split_target("-100123/2") == ("-100123", 2)
+    assert split_target("https://t.me/radio_danang/37560") == ("radio_danang", 37560)
+    assert split_target("t.me/c/123/37560") == ("-100123", 37560)
+    assert split_target("избранное") == ("избранное", None)
+    try:
+        split_target("radio_danang/37560/99")
+    except RuntimeError as err:
+        assert "radio_danang/37560" in str(err)
+    else:
+        raise AssertionError("post link was accepted as a topic")
 
 
 def main(argv):
@@ -314,7 +389,7 @@ def main(argv):
         return 0
     if len(argv) < 3:
         print("usage: post.py CHAT [CHAT ...] MARKDOWN", file=sys.stderr)
-        print("CHAT is a chat id, @username, or избранное", file=sys.stderr)
+        print("CHAT is a chat id, @username, избранное, or chat/topic", file=sys.stderr)
         return 2
     try:
         return post(argv[1:-1], argv[-1])
