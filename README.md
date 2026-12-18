@@ -20,6 +20,8 @@
   grok-voice file.wav
   ```
 
+- `nautilus_heic` — пункт «Convert HEIC» в контекстном меню Nautilus: выбранные HEIC/HEIF конвертируются в png, jpeg или webp (zenity-диалог), результат рядом с исходником. Нужны `heif-convert` и `zenity`.
+
 ## Установка
 
 Корень репозитория — каталог Stow, каждый каталог утилиты — пакет. Скрипт лежит в `bin/` этого пакета и появляется в `~/.local/bin`. Цель записана в [`.stowrc`](.stowrc).

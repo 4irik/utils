@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Nautilus: правый клик по HEIC/HEIF -> конвертация в png, jpeg или webp.
+# Файлы результата кладутся рядом с исходниками с тем же именем.
+set -euo pipefail
+
+pick=$(zenity --list --radiolist --title="Конвертация HEIC" \
+    --text="Формат для ${#@} файл(ов):" --column="" --column="Формат" \
+    TRUE png TRUE jpeg TRUE webp) || exit 0
+
+failed=0
+for path in "$@"; do
+    [ -f "$path" ] || continue
+    dest="${path%.*}.$pick"
+    if ! heif-convert -q 90 --quiet "$path" "$dest"; then
+        echo "не удалось: $path" >&2
+        failed=1
+    fi
+done
+
+if [ "$failed" -eq 0 ]; then
+    zenity --info --title="Конвертация HEIC" --text="Готово: формат $pick"
+fi
+exit "$failed"
